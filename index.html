@@ -1,0 +1,296 @@
+<!DOCTYPE html>
+<html lang="hi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title>Highway Yaar</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0;user-select:none;-webkit-user-select:none;touch-action:none}
+body{overflow:hidden;background:#14233b;color:#fff;font:600 15px system-ui,sans-serif}
+canvas{display:block}
+#hud{position:fixed;top:env(safe-area-inset-top,0);left:0;right:0;padding:8px 12px;text-shadow:0 1px 4px #000;pointer-events:none;white-space:pre-line}
+#menu{position:fixed;inset:0;overflow:auto;padding:20px;background:#14233bee;text-align:center;touch-action:pan-y}
+#menu *{touch-action:pan-y}
+h1{font-size:32px;font-style:italic;color:#ffc928;margin-bottom:8px}
+select,input,#menu button{width:100%;max-width:340px;margin:5px auto;display:block;padding:11px;border:0;border-radius:6px;font:inherit}
+#menu button{background:#ffc928;color:#14233b}
+.c{position:fixed;bottom:calc(14px + env(safe-area-inset-bottom,0px));width:66px;height:66px;border-radius:50%;border:2px solid #fff8;background:#0006;color:#fff;font:700 13px system-ui}
+</style>
+</head>
+<body>
+<div id="hud"></div>
+<button class="c" data-k="left" style="left:10px">◀</button>
+<button class="c" data-k="right" style="left:86px">▶</button>
+<button class="c" data-k="gas" style="right:10px">GAS</button>
+<button class="c" data-k="brake" style="right:86px">BRAKE</button>
+<button class="c" data-k="jump" style="right:10px;margin-bottom:76px">JUMP</button>
+<button class="c" data-k="nitro" style="right:86px;margin-bottom:76px">NITRO</button>
+
+<div id="menu">
+<h1>Highway Yaar</h1>
+<p id="info"></p>
+<select id="veh"></select>
+<select id="mode"><option value="race">Race (1500 m)</option><option value="trial">Time Trial (1000 m)</option><option value="free">Endless</option></select>
+<select id="time"><option value="day">Din</option><option value="sunset">Sunset</option><option value="night">Night</option></select>
+<select id="gfx"><option value="1">Graphics: Medium</option><option value="0">Graphics: Low</option><option value="2">Graphics: High</option></select>
+<button id="solo">Akele khelo</button>
+<button id="host">Room banao</button>
+<input id="code" placeholder="Room code" inputmode="numeric">
+<button id="join">Room join karo</button>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-database-compat.js"></script>
+<script>
+// ====== FRIENDS KE LIYE: apna Firebase config yahan daalo ======
+const FIREBASE = { apiKey: "", databaseURL: "" };
+
+// Gaadiyan: naam, type, speed, pickup, handling, coins, rang
+const V = [
+ ["Sport Bike","bike",42,18,9,0,0xe63946],
+ ["Dirt Bike","bike",38,22,11,50,0x2a9d8f],
+ ["Street Coupe","car",48,16,7,150,0x1d4ed8],
+ ["Red Supercar","car",58,20,6,400,0xd00000],
+ ["Monster Truck","truck",34,13,5,250,0xf4a300]
+];
+const $ = id => document.getElementById(id);
+let save = {coins:0, dist:0, jumps:0, best:0};
+try { Object.assign(save, JSON.parse(localStorage.getItem("hy") || "{}")); } catch(e){}
+const store = () => { try { localStorage.setItem("hy", JSON.stringify(save)); } catch(e){} };
+
+function menu(msg){
+  const sel = Math.max(0, +$("veh").value || 0);
+  $("veh").innerHTML = V.map((v,i)=>`<option value="${i}" ${save.coins<v[5]?"disabled":""}>${v[0]}${save.coins<v[5]?" 🔒 "+v[5]+" coins":""}</option>`).join("");
+  $("veh").value = sel;
+  const t = (n,g) => (n>=g?"✅ ":"⬜ ") + Math.min(n|0,g) + "/" + g;
+  $("info").innerText = (msg?msg+"\n\n":"") + `Coins: ${save.coins}\nTasks (har ek par +100 coins)\n${t(save.dist,5000)} metre chalao\n${t(save.jumps,25)} jump\nBest time trial: ${save.best?save.best.toFixed(1)+" s":"-"}`;
+  $("menu").style.display = "block";
+}
+
+const R = new THREE.WebGLRenderer({antialias:true});
+R.outputEncoding = THREE.sRGBEncoding;
+R.toneMapping = THREE.ACESFilmicToneMapping;
+document.body.prepend(R.domElement);
+const scene = new THREE.Scene(), cam = new THREE.PerspectiveCamera(65,1,.1,400);
+const resize = () => { R.setSize(innerWidth,innerHeight); cam.aspect = innerWidth/innerHeight; cam.updateProjectionMatrix(); };
+addEventListener("resize", resize); resize();
+
+// PBR texture code se banta hai, koi image file nahi chahiye
+function noise(base, rep){
+  const c = document.createElement("canvas"); c.width = c.height = 256;
+  const x = c.getContext("2d"); x.fillStyle = base; x.fillRect(0,0,256,256);
+  for(let i=0;i<5000;i++){ x.fillStyle = Math.random()<.5?"#0002":"#fff1"; x.fillRect(Math.random()*256,Math.random()*256,2,2); }
+  const t = new THREE.CanvasTexture(c); t.wrapS = t.wrapT = THREE.RepeatWrapping; t.repeat.set(...rep); t.encoding = THREE.sRGBEncoding; return t;
+}
+const M = (color, metalness=0, roughness=.8, o={}) => new THREE.MeshStandardMaterial({color,metalness,roughness,...o});
+const roadM = M(0xffffff,.3,.45,{map:noise("#4a4d52",[2,8])});
+const grassM = M(0xffffff,0,1,{map:noise("#4f7d3a",[12,12])});
+const white = M(0xffffff), trunk = M(0x6b4226), leaf = M(0x2f6b3c), gold = M(0xffc928,.9,.25), rock = M(0x777777,.1,.9), rubber = M(0x111111,0,.9), glass = M(0x223344,.9,.08);
+
+function mesh(geo, mat, x,y,z, parent){
+  const m = new THREE.Mesh(geo,mat); m.position.set(x,y,z); m.castShadow = true; parent.add(m); return m;
+}
+const box = (w,h,d) => new THREE.BoxGeometry(w,h,d);
+const cyl = (r,h,s=16) => new THREE.CylinderGeometry(r,r,h,s);
+
+function vehicle(i){
+  const [,type,,,,,col] = V[i], g = new THREE.Group(), paint = M(col,.8,.25);
+  const wheel = (x,z,r,w) => { const t = mesh(cyl(r,w),rubber,x,r,z,g); t.rotation.z = Math.PI/2; const h = mesh(cyl(r*.5,w+.02),gold,x,r,z,g); h.rotation.z = Math.PI/2; };
+  if(type==="bike"){
+    wheel(0,-.8,.42,.2); wheel(0,.8,.42,.28);
+    mesh(box(.4,.35,1.3),paint,0,.75,0,g); mesh(box(.5,.4,.4),paint,0,1,-.55,g);
+    mesh(box(.8,.08,.08),rubber,0,1.28,-.6,g);
+    mesh(box(.45,.75,.35),M(0x222a44),0,1.35,.25,g).rotation.x = -.45;
+    mesh(new THREE.SphereGeometry(.24,16,12),paint,0,1.85,0,g);
+  } else {
+    const big = type==="truck", r = big?.65:.38, x = big?1.1:.9;
+    for(const a of [-x,x]) for(const z of [-1.3,1.3]) wheel(a,z,r,big?.55:.3);
+    mesh(box(1.8,big?.8:.45,3.8),paint,0,r+(big?.55:.25),0,g);
+    mesh(box(1.5,big?.8:.45,big?1.4:1.8),glass,0,r+(big?1.35:.7),big?-.6:.2,g);
+    mesh(box(1.52,.1,big?1.3:1.3),paint,0,r+(big?1.8:.97),big?-.6:.3,g);
+  }
+  return g;
+}
+
+// ---- Chunk streaming ----
+const L = 60, chunks = new Map(); let seed = 1;
+function rng(n){ let s = (n*9301+49297)%233280; return () => (s = (s*9301+49297)%233280)/233280; }
+function makeChunk(i){
+  const g = new THREE.Group(), r = rng(seed*31+i+5), z = -i*L, items = [];
+  const flat = (w,mat,x,y) => { const m = mesh(new THREE.PlaneGeometry(w,L),mat,x,y,z-L/2,g); m.rotation.x = -Math.PI/2; m.castShadow = false; m.receiveShadow = true; };
+  flat(12,roadM,0,0); flat(60,grassM,-36,-.02); flat(60,grassM,36,-.02);
+  for(let k=0;k<L;k+=8) mesh(box(.15,.02,3),white,0,.02,z-k,g);
+  for(let k=0;k<7;k++){
+    const x = (r()<.5?-1:1)*(8+r()*18), tz = z-r()*L;
+    mesh(cyl(.25,2,8),trunk,x,1,tz,g); mesh(new THREE.ConeGeometry(1.6,4,8),leaf,x,3.8,tz,g);
+  }
+  for(let k=0;k<5;k++){
+    const coin = k>1, x = (r()*2-1)*4.8, iz = z-k*12-r()*6;
+    if(i<1) continue;
+    const m = coin ? mesh(cyl(.45,.12),gold,x,.9,iz,g) : mesh(new THREE.DodecahedronGeometry(.8),rock,x,.5,iz,g);
+    if(coin) m.rotation.x = Math.PI/2;
+    items.push({m,coin});
+  }
+  g.userData.items = items; scene.add(g); return g;
+}
+function stream(z){
+  const c = Math.floor(-z/L);
+  for(let i=c-1;i<=c+4;i++) if(!chunks.has(i)) chunks.set(i,makeChunk(i));
+  for(const [i,g] of chunks) if(i<c-1||i>c+4){ drop(g); chunks.delete(i); }
+}
+function drop(g){ scene.remove(g); g.traverse(o=>o.geometry&&o.geometry.dispose()); }
+
+// ---- Lighting: sky environment (HDRI jaisa), sun, fog ----
+const hemi = new THREE.HemisphereLight(0xffffff,0x445533,.5), sun = new THREE.DirectionalLight(0xffffff,1.6);
+sun.shadow.mapSize.set(1024,1024); sun.shadow.radius = 4;
+Object.assign(sun.shadow.camera,{left:-20,right:20,top:20,bottom:-20,far:80});
+scene.add(hemi,sun,sun.target);
+const head = new THREE.PointLight(0xfff2cc,0,30); scene.add(head);
+let envRT;
+function setTime(t){
+  const [sky,ground,power,grade] = {day:[0x9fd0f5,0x667755,1.6,"saturate(1.15) contrast(1.05)"],sunset:[0xf59e6b,0x553344,1.2,"sepia(.2) saturate(1.35)"],night:[0x0b1630,0x05070c,.25,"saturate(.85) contrast(1.15) hue-rotate(8deg)"]}[t];
+  scene.background = new THREE.Color(sky); scene.fog = new THREE.FogExp2(sky,.011);
+  sun.intensity = power; sun.color.set(t==="sunset"?0xffb070:0xffffff); hemi.intensity = power*.3;
+  head.intensity = t==="night"?2:0;
+  const es = new THREE.Scene(); es.background = new THREE.Color(sky);
+  const panel = (c,x,y,z,s) => { const m = new THREE.Mesh(box(s,s,s),new THREE.MeshBasicMaterial({color:c})); m.position.set(x,y,z); es.add(m); };
+  panel(t==="night"?0x8899bb:0xffffff,8,10,4,5); panel(ground,0,-14,0,20);
+  const p = new THREE.PMREMGenerator(R); if(envRT) envRT.dispose(); envRT = p.fromScene(es,.04); scene.environment = envRT.texture; p.dispose();
+  R.domElement.style.filter = grade;
+}
+
+// ---- Particles ----
+const N = 150, pos = new Float32Array(N*3).fill(-99), vel = [], pg = new THREE.BufferGeometry();
+pg.setAttribute("position", new THREE.BufferAttribute(pos,3));
+const pm = new THREE.PointsMaterial({size:.25,transparent:true,opacity:.7});
+const dust = new THREE.Points(pg,pm); dust.frustumCulled = false; scene.add(dust);
+let pi = 0;
+function puff(x,y,z){ pos.set([x+Math.random()-.5,y,z],pi*3); vel[pi] = [Math.random()*2-1,Math.random()*2,3]; pi = (pi+1)%N; }
+
+// ---- Controls ----
+const K = {}, keys = {ArrowLeft:"left",ArrowRight:"right",ArrowUp:"gas",ArrowDown:"brake",Space:"jump",ShiftLeft:"nitro"};
+document.querySelectorAll(".c").forEach(b=>{
+  b.onpointerdown = () => K[b.dataset.k] = true;
+  b.onpointerup = b.onpointercancel = b.onpointerleave = () => K[b.dataset.k] = false;
+  b.oncontextmenu = e => e.preventDefault();
+});
+onkeydown = e => { if(keys[e.code]) K[keys[e.code]] = true; };
+onkeyup = e => { if(keys[e.code]) K[keys[e.code]] = false; };
+
+// ---- Game ----
+let P, me, mirror, running = false, db, room, myId = "p"+Math.random().toString(36).slice(2,8), others = {}, offset = 0, sent = 0;
+
+function start(startAt){
+  const v = +$("veh").value, mode = $("mode").value, q = +$("gfx").value;
+  R.setPixelRatio(Math.min(devicePixelRatio,[1,1.5,2][q])); resize();
+  R.shadowMap.enabled = q>0; R.shadowMap.type = THREE.PCFSoftShadowMap; sun.castShadow = q>0;
+  [roadM,grassM].forEach(m=>m.needsUpdate=true);
+  chunks.forEach(drop); chunks.clear();
+  if(me) scene.remove(me); if(mirror) scene.remove(mirror);
+  me = vehicle(v); scene.add(me);
+  // High: geeli sadak par ulta aks (planar reflection jaisa)
+  mirror = null;
+  roadM.transparent = q===2; roadM.opacity = q===2?.82:1;
+  if(q===2){ mirror = vehicle(v); mirror.scale.y = -1; scene.add(mirror); }
+  setTime($("time").value);
+  P = {v,mode,x:room?(Math.random()*8-4):0,z:0,y:0,vy:0,s:0,nitro:100,time:0,coins:0,hit:0,startAt};
+  running = true; $("menu").style.display = "none";
+}
+
+function finish(){
+  running = false;
+  if(P.mode==="trial" && (!save.best || P.time<save.best)) save.best = P.time;
+  store();
+  menu(`Finish! ${P.time.toFixed(1)} s, ${P.coins} coins`);
+}
+
+function reward(key,goal,add){
+  const before = save[key]; save[key] += add;
+  if(before<goal && save[key]>=goal) save.coins += 100;
+}
+
+function update(dt){
+  if(P.startAt && Date.now()+offset < P.startAt) return;
+  const [,type,max,acc,turn] = V[P.v];
+  const boost = K.nitro && P.nitro>0 && P.s>5;
+  P.nitro = Math.max(0,Math.min(100,P.nitro+(boost?-35:6)*dt));
+  P.s += (K.gas||boost ? acc*(boost?2:1) : -8)*dt;
+  if(K.brake) P.s -= 35*dt;
+  const top = max*(boost?1.35:1);
+  P.s = Math.max(0,Math.min(P.s, Math.max(top,P.s-20*dt)));
+  const dir = (K.right?1:0)-(K.left?1:0);
+  P.x = Math.max(-7,Math.min(7,P.x+dir*turn*dt*Math.min(1,P.s/10)));
+  if(Math.abs(P.x)>6) P.s *= 1-dt;
+  if(K.jump && P.y===0){ P.vy = 8; reward("jumps",25,1); }
+  P.vy -= 22*dt; P.y = Math.max(0,P.y+P.vy*dt); if(!P.y) P.vy = 0;
+  const d = P.s*dt; P.z -= d; P.time += dt; P.hit -= dt; reward("dist",5000,d);
+  for(const g of chunks.values()) for(const it of g.userData.items){
+    const m = it.m; if(!m.visible) continue;
+    if(it.coin) m.rotation.z += 3*dt;
+    if(Math.abs(m.position.z-P.z)<(type==="bike"?1.2:2.2) && Math.abs(m.position.x-P.x)<(type==="bike"?1:1.7) && P.y<1.2){
+      if(it.coin){ m.visible = false; P.coins++; save.coins++; }
+      else if(P.hit<0){ P.hit = 1; P.s *= type==="truck"?.7:.25; for(let i=0;i<20;i++) puff(P.x,.8,P.z); }
+    }
+  }
+  if((boost || (dir && P.s>20) || Math.abs(P.x)>6) && !P.y){ pm.color.set(boost?0xff7b00:0xc9b79c); puff(P.x,.2,P.z+2); }
+  const goal = {race:1500,trial:1000}[P.mode];
+  if(goal && -P.z>=goal) finish();
+}
+
+let last = performance.now();
+function loop(now){
+  requestAnimationFrame(loop);
+  const dt = Math.min(.05,(now-last)/1000); last = now;
+  if(!running) return;
+  update(dt); stream(P.z);
+  me.position.set(P.x,P.y,P.z);
+  me.rotation.z = V[P.v][1]==="bike" ? ((K.left?1:0)-(K.right?1:0))*.3 : 0;
+  if(mirror){ mirror.position.set(P.x,-P.y-.01,P.z); mirror.rotation.z = -me.rotation.z; }
+  for(let i=0;i<N;i++) if(vel[i]) for(let a=0;a<3;a++) pos[i*3+a] += vel[i][a]*dt;
+  pg.attributes.position.needsUpdate = true;
+  sun.position.set(P.x+12,25,P.z+8); sun.target.position.set(P.x,0,P.z);
+  head.position.set(P.x,2,P.z-5);
+  cam.position.set(P.x*.7,4.2,P.z+8.5); cam.lookAt(P.x,1,P.z-6);
+  R.render(scene,cam);
+  const wait = P.startAt ? Math.ceil((P.startAt-Date.now()-offset)/1000) : 0;
+  $("hud").textContent = (room?`Room ${room.key}\n`:"") + (wait>0?`Start in ${wait}\n`:"") +
+    `${Math.round(P.s*3.6)} km/h   ${Math.round(-P.z)} m   ${P.time.toFixed(1)} s\nCoins ${P.coins}   Nitro ${Math.round(P.nitro)}%` +
+    Object.values(others).map(o=>`\nDost: ${Math.round(-o.z)} m`).join("");
+  for(const o of Object.values(others)) o.mesh.position.lerp(new THREE.Vector3(o.x,o.y,o.z),.25);
+  if(room && now-sent>100){ sent = now; room.child("players/"+myId).set({x:P.x,y:P.y,z:P.z,v:P.v}); }
+}
+requestAnimationFrame(loop);
+
+// ---- Online room ----
+async function online(create){
+  if(!FIREBASE.databaseURL) return menu("Friends ke liye pehle Firebase config daalo.");
+  try{
+    if(!db){ firebase.initializeApp(FIREBASE); db = firebase.database(); offset = (await db.ref(".info/serverTimeOffset").once("value")).val() || 0; }
+    const code = create ? String(1000+Math.floor(Math.random()*9000)) : $("code").value.trim();
+    if(!/^\d{4}$/.test(code)) return menu("4 number ka room code likho.");
+    const ref = db.ref("rooms/"+code);
+    if(create) await ref.set({mode:$("mode").value,time:$("time").value,startAt:Date.now()+offset+30000});
+    const data = (await ref.once("value")).val();
+    if(!data) return menu("Ye room nahi mila.");
+    if(room) room.child("players").off();
+    Object.values(others).forEach(o=>scene.remove(o.mesh)); others = {};
+    room = ref; seed = +code; $("mode").value = data.mode; $("time").value = data.time;
+    ref.child("players/"+myId).onDisconnect().remove();
+    ref.child("players").on("value", s=>{
+      const all = s.val() || {};
+      for(const id in all){ if(id===myId) continue;
+        if(!others[id]){ others[id] = {mesh:vehicle(V[all[id].v]?all[id].v:0)}; scene.add(others[id].mesh); }
+        Object.assign(others[id],all[id]); }
+      for(const id in others) if(!all[id]){ scene.remove(others[id].mesh); delete others[id]; }
+    });
+    start(data.startAt);
+  }catch(e){ menu("Online connect nahi hua: "+e.message); }
+}
+$("host").onclick = () => online(true);
+$("join").onclick = () => online(false);
+$("solo").onclick = () => { if(room){ room.child("players/"+myId).remove(); room.child("players").off(); room = null; } Object.values(others).forEach(o=>scene.remove(o.mesh)); others = {}; seed = 1+Math.floor(Math.random()*999); start(0); };
+menu();
+</script>
+</body>
+</html>
